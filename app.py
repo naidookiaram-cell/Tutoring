@@ -95,7 +95,7 @@ SCHEMAS = {
                      "University": "text", "Degree and year": "text", "Subjects": "text",
                      "Levels": "text", "Matric results": "text", "Uni transcript": "text",
                      "Availability": "text", "Why KeyStone": "text"},
-    "packages": {"Start date": "text", "Student": "text", "Parent": "text", "Tutor": "text",
+    "packages": {"ID": "text", "Start date": "text", "Student": "text", "Parent": "text", "Tutor": "text",
                   "Subject": "text", "Level": "text", "Package": "text", "Package size": "int",
                  "Price (R)": "int", "Lessons done": "int",
                  "Client paid": "bool", "Tutor paid": "bool"},
@@ -107,7 +107,11 @@ SCHEMAS = {
                "Amount": "int", "Name": "text", "Email": "text", "Phone": "text",
                "Proof of payment": "text", "Status": "text"},
     "tutors": {"Name": "text", "University": "text", "Degree": "text", "Subjects": "text",
-               "Grades": "text", "Fun fact": "text", "Show": "bool"},
+               "Grades": "text", "Fun fact": "text", "Show": "bool", "Code": "text"},
+    "lessons": {"Logged": "text", "Date": "text", "Tutor": "text", "Package ID": "text",
+                "Student": "text", "Subject": "text", "Level": "text", "Minutes": "int",
+                "Topics": "text", "Homework": "text", "How it went": "text",
+                "Note for parent": "text", "Tutor gets": "int", "Paid": "bool"},
 }
 
 
@@ -216,6 +220,52 @@ def append(name: str, row: dict) -> None:
         _read_raw.clear()
     else:
         save(name, pd.concat([load(name), pd.DataFrame([row])], ignore_index=True))
+
+
+# ---------- Notifications (Telegram and/or email) ----------
+# Add to Streamlit Secrets to switch on. Either or both:
+#   TELEGRAM_BOT_TOKEN = "..."   TELEGRAM_CHAT_ID = "..."
+#   NOTIFY_EMAIL_FROM = "you@gmail.com"   NOTIFY_EMAIL_PASSWORD = "gmail app password"
+#   NOTIFY_EMAIL_TO = "KeyStoneTutors@outlook.com"   (optional, defaults to EMAIL)
+def _send_notification(title: str, lines: list, cfg: dict) -> None:
+    text = title + "\n\n" + "\n".join(lines)
+    if cfg.get("tg_token") and cfg.get("tg_chat"):
+        try:
+            import requests
+            requests.post(f"https://api.telegram.org/bot{cfg['tg_token']}/sendMessage",
+                          json={"chat_id": cfg["tg_chat"], "text": text}, timeout=15)
+        except Exception:
+            pass
+    if cfg.get("mail_from") and cfg.get("mail_pw"):
+        try:
+            import smtplib
+            from email.message import EmailMessage
+            msg = EmailMessage()
+            msg["Subject"] = f"KeyStone: {title}"
+            msg["From"] = cfg["mail_from"]
+            msg["To"] = cfg["mail_to"]
+            msg.set_content(text + f"\n\nOpen Admin: https://keystonetutoring.streamlit.app/admin")
+            with smtplib.SMTP_SSL(cfg["mail_host"], int(cfg["mail_port"]), timeout=20) as smtp:
+                smtp.login(cfg["mail_from"], cfg["mail_pw"])
+                smtp.send_message(msg)
+        except Exception:
+            pass
+
+
+def notify(title: str, **fields) -> None:
+    """Ping Kiara about a new booking/order/etc. Runs in the background and never breaks the page."""
+    cfg = {
+        "tg_token": _secret("TELEGRAM_BOT_TOKEN"), "tg_chat": _secret("TELEGRAM_CHAT_ID"),
+        "mail_from": _secret("NOTIFY_EMAIL_FROM"), "mail_pw": _secret("NOTIFY_EMAIL_PASSWORD"),
+        "mail_to": _secret("NOTIFY_EMAIL_TO") or EMAIL,
+        "mail_host": _secret("NOTIFY_SMTP_HOST") or "smtp.gmail.com",
+        "mail_port": _secret("NOTIFY_SMTP_PORT") or 465,
+    }
+    if not ((cfg["tg_token"] and cfg["tg_chat"]) or (cfg["mail_from"] and cfg["mail_pw"])):
+        return
+    lines = [f"{k.replace('_', ' ')}: {v}" for k, v in fields.items() if str(v).strip()]
+    import threading
+    threading.Thread(target=_send_notification, args=(title, lines, cfg), daemon=True).start()
 
 
 # First run on a laptop: start the tutor list with Palesa so the page isn't empty
@@ -366,6 +416,30 @@ def package_value(level: str, size: int) -> int:
     single, four, ten = PRICES.get(level, (0, 0, 0))
     per = ten if size >= 10 else four if size >= 4 else single
     return per * size
+
+
+def _short_code(prefix: str = "", n: int = 6) -> str:
+    import secrets as _s
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # no 0/O/1/I mix-ups
+    return prefix + "".join(_s.choice(alphabet) for _ in range(n))
+
+
+def with_package_ids(pk: pd.DataFrame):
+    """Give every package row an ID (used to link logged lessons). Returns (df, changed)."""
+    pk = pk.copy()
+    missing = (pk["ID"].str.strip() == "") & ((pk["Student"].str.strip() != "") | (pk["Package size"] > 0))
+    for i in pk.index[missing]:
+        pk.at[i, "ID"] = _short_code("PK-", 5)
+    return pk, bool(missing.any())
+
+
+def lesson_pay(pkg_row) -> int:
+    """What the tutor earns for one lesson of this package (51% of the per-lesson price)."""
+    size = int(pkg_row["Package size"] or 0)
+    if size <= 0:
+        return 0
+    value = int(pkg_row["Price (R)"] or 0) or package_value(pkg_row["Level"], size)
+    return round(value / size * TUTOR_SHARE)
 
 
 def booking_total(level: str, package: str):
@@ -809,6 +883,9 @@ def page_book():
                 "Subject": subject, "Package": package,
                 "Total": rand(total) if total else "To be confirmed", "Notes": notes,
             })
+            notify("📚 New booking", Parent=parent, WhatsApp=phone, Email=email, Student=student,
+                   Level=grade, Subject=subject, Package=package,
+                   Total=rand(total) if total else "To be confirmed", Notes=notes)
             st.session_state["book_form_n"] += 1
             st.session_state["booked_ok"] = (
                 f"Thank you, {parent.strip().split()[0]}! We've received your booking for "
@@ -897,6 +974,8 @@ def page_join():
                     "Matric results": matric_path, "Uni transcript": uni_path,
                     "Availability": avail, "Why KeyStone": why,
                 })
+                notify("🎓 New tutor application", Name=name, Phone=phone, Email=email, University=uni,
+                       Subjects=", ".join(subj), Levels=", ".join(lvls))
                 st.session_state["apply_form_n"] += 1   # fresh, empty form
                 st.session_state["applied_ok"] = True
                 st.rerun()
@@ -1016,6 +1095,9 @@ def page_checkout():
                     "Name": name, "Email": email.strip().lower(), "Phone": phone,
                     "Proof of payment": pop_path, "Status": "Pending",
                 })
+                notify("💳 New workbook order - check payment", Ref=ref, Workbook=p["Title"],
+                       Amount=rand(int(p["Price"])), Name=name, Email=email, Phone=phone,
+                       Next="Admin > Orders: check proof of payment and approve")
                 st.session_state["co_form_n"] = n + 1
                 st.session_state["order_done"] = ref
                 st.session_state.pop("order_ref", None)
@@ -1099,6 +1181,8 @@ def page_review():
                                "Stars": int(stars), "Show": False,
                                "Submitted": datetime.now().strftime("%Y-%m-%d %H:%M"),
                                "Name (private)": name.strip()})
+            notify("⭐ New review (hidden until you approve it)", Stars=int(stars), From=name.strip(),
+                   Review=quote.strip())
             st.session_state["review_form_n"] = n + 1
             st.session_state["review_ok"] = True
             st.rerun()
@@ -1124,12 +1208,13 @@ def page_admin():
             st.session_state["admin"] = False
             st.rerun()
 
-        a_pk, a_bk, a_ap, a_or, a_sh, a_tu, a_rv = st.tabs(
-            ["Packages", "Bookings", "Applications", "Orders", "Shop", "Tutors", "Reviews"])
+        a_pk, a_ls, a_bk, a_ap, a_or, a_sh, a_tu, a_rv = st.tabs(
+            ["Packages", "Lessons & pay", "Bookings", "Applications", "Orders", "Shop", "Tutors", "Reviews"])
 
         with a_pk:
-            st.write("Track each package here. Tick **Client paid** and **Tutor paid** as money moves.")
-            pk = load("packages")
+            st.write("Add each package here (one row per student). Tutors log lessons at "
+                     "**/log** and **Lessons done** goes up by itself.")
+            pk, _ = with_package_ids(load("packages"))
             tutor_names = sorted(load("tutors")["Name"].loc[lambda s: s.str.strip() != ""].unique())
             edited = st.data_editor(
                 pk, num_rows="dynamic", width="stretch", hide_index=True, key="pk_edit",
@@ -1147,10 +1232,12 @@ def page_admin():
                              "Fill in for special packages."),
                     "Lessons done": st.column_config.NumberColumn(min_value=0, max_value=10, step=1),
                     "Start date": st.column_config.TextColumn(help="e.g. 2026-11-03"),
+                    "ID": st.column_config.TextColumn(disabled=True, help="Made automatically"),
+                    "Tutor paid": None,
                 },
             )
             if st.button("Save packages", type="primary"):
-                save("packages", edited)
+                save("packages", with_package_ids(edited)[0])
                 st.success("Saved.")
 
             view = edited.copy()
@@ -1164,28 +1251,71 @@ def page_admin():
                 view["Tutor gets"] = (view["Value"] * TUTOR_SHARE).round().astype(int)
                 done = view["Lessons done"] >= view["Package size"]
                 active = view[~done]
-                to_pay = view[done & ~view["Tutor paid"].astype(bool)]
+                almost = view[view["Package size"] - view["Lessons done"] <= 1]
+                unpaid = load("lessons")
+                unpaid = unpaid[~unpaid["Paid"]]
                 m1, m2, m3 = st.columns(3)
                 m1.metric("Active packages", len(active))
-                m2.metric("Ready to pay tutor", len(to_pay))
-                m3.metric("Owed to tutors", rand(int(to_pay["Tutor gets"].sum())))
+                m2.metric("Finished or 1 lesson left", len(almost))
+                m3.metric("Owed to tutors", rand(int(unpaid["Tutor gets"].sum())))
 
+                if not almost.empty:
+                    st.markdown("#### Time to ask about renewing")
+                    st.dataframe(almost[["Student", "Parent", "Tutor", "Lessons done", "Package size"]],
+                                 hide_index=True, width="stretch")
                 if not active.empty:
                     st.markdown("#### In progress")
                     for _, r in active.iterrows():
                         st.progress(
                             min(1.0, r["Lessons done"] / r["Package size"]),
                             text=f"{r['Student'] or 'Unnamed'} with {r['Tutor'] or 'no tutor yet'}: "
-                                 f"lesson {r['Lessons done']} of {r['Package size']}",
+                                 f"{r['Lessons done']} of {r['Package size']} lessons done",
                         )
-                if not to_pay.empty:
-                    st.markdown("#### Package complete: pay the tutor")
-                    st.dataframe(
-                        to_pay[["Student", "Tutor", "Level", "Package size", "Value", "Tutor gets"]],
-                        hide_index=True, width="stretch",
-                        column_config={"Value": st.column_config.NumberColumn(format="R%d"),
-                                       "Tutor gets": st.column_config.NumberColumn(format="R%d")},
-                    )
+
+        with a_ls:
+            ls = load("lessons")
+            if ls.empty:
+                st.info("No lessons logged yet. Give each tutor a code in the **Tutors** tab and send them "
+                        "the link: your site address + /log")
+            else:
+                months = sorted({d[:7] for d in ls["Date"] if len(d) >= 7}, reverse=True)
+                month = st.selectbox("Month", months, key="pay_month")
+                mon = ls[ls["Date"].str.startswith(month)]
+                st.markdown(f"#### Tutor pay for {datetime.strptime(month, '%Y-%m'):%B %Y}")
+                summary = (mon.assign(Unpaid=mon["Tutor gets"].where(~mon["Paid"], 0))
+                           .groupby("Tutor", as_index=False)
+                           .agg(Lessons=("Date", "count"), Earned=("Tutor gets", "sum"),
+                                Unpaid=("Unpaid", "sum")))
+                st.dataframe(summary, hide_index=True, width="stretch",
+                             column_config={"Earned": st.column_config.NumberColumn(format="R%d"),
+                                            "Unpaid": st.column_config.NumberColumn(format="R%d")})
+                for _, r in summary[summary["Unpaid"] > 0].iterrows():
+                    if st.button(f"Mark {r['Tutor']} as paid ({rand(int(r['Unpaid']))})",
+                                 key=f"paid_{month}_{r['Tutor']}"):
+                        ls.loc[(ls["Tutor"] == r["Tutor"]) & ls["Date"].str.startswith(month), "Paid"] = True
+                        save("lessons", ls)
+                        st.success(f"Marked {r['Tutor']} as paid for {month}.")
+                        st.rerun()
+
+                st.markdown("#### Student progress")
+                students = sorted(s_ for s_ in ls["Student"].unique() if s_.strip())
+                who = st.selectbox("Student", students, key="prog_student")
+                hist = ls[ls["Student"] == who].sort_values("Date")
+                st.dataframe(hist[["Date", "Tutor", "Subject", "Topics", "Homework", "How it went",
+                                   "Note for parent"]], hide_index=True, width="stretch")
+                summary_txt = f"Progress update for {who}\n\n" + "\n".join(
+                    f"• {pd.to_datetime(r['Date']).strftime('%d %b')}: {r['Topics']}"
+                    + (f" (homework: {r['Homework']})" if r["Homework"] else "")
+                    for _, r in hist.iterrows())
+                st.text_area("Copy this to send to the parent", summary_txt, height=180, key="prog_txt")
+
+                with st.expander("Fix a mistake in the lesson log"):
+                    st.caption("Changes here don't update 'Lessons done' in Packages, so fix that too if needed.")
+                    fixed = st.data_editor(ls, num_rows="dynamic", width="stretch", hide_index=True,
+                                           key="ls_edit")
+                    if st.button("Save lesson log", key="ls_save"):
+                        save("lessons", fixed)
+                        st.success("Saved.")
 
         with a_bk:
             bk = load("bookings")
@@ -1310,12 +1440,21 @@ def page_admin():
                 st.success("Saved.")
 
         with a_tu:
-            st.write("Edit tutor profiles. Untick **Show** to hide someone from the Our tutors page.")
+            st.write("Edit tutor profiles. Untick **Show** to hide someone from the Our tutors page. "
+                     "**Code** is each tutor's private code for logging lessons at /log (never shown publicly).")
             tu = st.data_editor(load("tutors"), num_rows="dynamic", width="stretch",
                                 hide_index=True, key="tu_edit")
-            if st.button("Save tutors", type="primary"):
+            b1, b2 = st.columns(2)
+            if b1.button("Save tutors", type="primary"):
                 save("tutors", tu)
                 st.success("Saved. Refresh the page to see the changes.")
+            if b2.button("Give every tutor without a code a new one"):
+                tu = tu.copy()
+                for i in tu.index[(tu["Code"].fillna("").str.strip() == "") & (tu["Name"].str.strip() != "")]:
+                    tu.at[i, "Code"] = _short_code()
+                save("tutors", tu)
+                st.success("Codes added. Send each tutor their code and the link: your site address + /log")
+                st.rerun()
 
         with a_rv:
             all_rv = load("reviews")
@@ -1337,6 +1476,123 @@ def page_admin():
                 save("reviews", rv)
                 st.success("Saved. Refresh the page to see the changes.")
 
+
+# ---------- Tutors: log a lesson (hidden page: /log) ----------
+def page_log():
+    st.markdown('<div class="hero" style="font-size:2.6rem">Log a <span class="hl">lesson.</span></div>',
+                unsafe_allow_html=True)
+    tutor = st.session_state.get("tutor_name")
+
+    if not tutor:
+        st.write("For KeyStone tutors. Type the personal code Kiara gave you.")
+        tries = st.session_state.get("code_tries", 0)
+        if tries >= 5:
+            st.error("Too many wrong codes. Close this page and try again later, or WhatsApp Kiara.")
+            return
+        with st.form("tutor_code"):
+            code = st.text_input("Your tutor code", type="password")
+            if st.form_submit_button("Continue", type="primary"):
+                tutors = load("tutors")
+                match = tutors[(tutors["Code"].str.strip() != "")
+                               & (tutors["Code"].str.strip().str.upper() == code.strip().upper())]
+                if code.strip() and not match.empty:
+                    st.session_state["tutor_name"] = match.iloc[0]["Name"].strip()
+                    st.session_state.pop("code_tries", None)
+                    st.rerun()
+                else:
+                    st.session_state["code_tries"] = tries + 1
+                    st.error("That code doesn't match. Check it and try again.")
+        return
+
+    t1, t2 = st.columns([4, 1])
+    t1.subheader(f"Hi {tutor.split()[0]}! 👋")
+    if t2.button("Log out", key="tutor_logout"):
+        st.session_state.pop("tutor_name", None)
+        st.rerun()
+
+    if st.session_state.pop("lesson_ok", None):
+        st.success("Lesson logged. Thank you! ✅")
+
+    pk = load("packages")
+    pk, changed = with_package_ids(pk)
+    if changed:
+        save("packages", pk)
+    mine = pk[(pk["Tutor"].str.strip() == tutor) & (pk["Package size"] > 0)]
+    active = mine[mine["Lessons done"] < mine["Package size"]]
+
+    if active.empty:
+        st.info("You don't have any students with lessons left right now. "
+                "Once Kiara adds a package for you, it will show up here.")
+    else:
+        labels = {r["ID"]: f'{r["Student"] or "Student"} · {r["Subject"]} '
+                           f'(lesson {int(r["Lessons done"]) + 1} of {int(r["Package size"])})'
+                  for _, r in active.iterrows()}
+        n = st.session_state.setdefault("log_form_n", 0)
+        with st.container(border=True):
+            pid = st.selectbox("Student", list(labels), format_func=labels.get, key=f"lg{n}_pk")
+            c1, c2 = st.columns(2)
+            day = c1.date_input("Date of the lesson", value=datetime.now().date(),
+                                max_value=datetime.now().date(), key=f"lg{n}_day")
+            minutes = c2.selectbox("Length", [60, 90, 120, 45, 30],
+                                   format_func=lambda m: f"{m} minutes", key=f"lg{n}_min")
+            topics = st.text_area("What did you cover?", key=f"lg{n}_topics",
+                                  placeholder="e.g. Hyperbolas: shifting asymptotes, finding the equation from a graph")
+            homework = st.text_input("Homework given (optional)", key=f"lg{n}_hw")
+            how = st.radio("How did it go?", ["😀 Great", "🙂 Good", "😐 Tough"], horizontal=True,
+                           key=f"lg{n}_how")
+            note = st.text_area("Note for the parent (optional)", key=f"lg{n}_note",
+                                placeholder="Anything the parent should know: progress, what to practise, test dates")
+            go = st.button("Log lesson", type="primary", key=f"lg{n}_go")
+
+        if go:
+            fresh, _ = with_package_ids(load("packages"))
+            row_i = fresh.index[fresh["ID"] == pid]
+            lessons = load("lessons")
+            dup = lessons[(lessons["Package ID"] == pid) & (lessons["Date"] == day.isoformat())]
+            if len(topics.strip()) < 5:
+                st.error("Please write a few words about what you covered.")
+            elif row_i.empty:
+                st.error("That package couldn't be found. Please WhatsApp Kiara.")
+            elif not dup.empty:
+                st.error(f"You've already logged a lesson with this student on {day:%d %b}. "
+                         "If that's a mistake, WhatsApp Kiara.")
+            else:
+                r = fresh.loc[row_i[0]]
+                if int(r["Lessons done"]) >= int(r["Package size"]):
+                    st.error("This package is already complete. Please WhatsApp Kiara so she can renew it.")
+                else:
+                    append("lessons", {
+                        "Logged": datetime.now().strftime("%Y-%m-%d %H:%M"), "Date": day.isoformat(),
+                        "Tutor": tutor, "Package ID": pid, "Student": r["Student"],
+                        "Subject": r["Subject"], "Level": r["Level"], "Minutes": int(minutes),
+                        "Topics": topics.strip(), "Homework": homework.strip(), "How it went": how,
+                        "Note for parent": note.strip(), "Tutor gets": lesson_pay(r), "Paid": False,
+                    })
+                    fresh.at[row_i[0], "Lessons done"] = int(r["Lessons done"]) + 1
+                    save("packages", fresh)
+                    if int(r["Lessons done"]) + 1 >= int(r["Package size"]):
+                        notify("🔁 Package finished - time to renew", Student=r["Student"], Tutor=tutor,
+                               Package=f'{int(r["Package size"])} lessons')
+                    st.session_state["log_form_n"] = n + 1
+                    st.session_state["lesson_ok"] = True
+                    st.rerun()
+
+    lessons = load("lessons")
+    mine_l = lessons[lessons["Tutor"].str.strip() == tutor]
+    month = datetime.now().strftime("%Y-%m")
+    this_month = mine_l[mine_l["Date"].str.startswith(month)]
+    st.markdown("#### This month")
+    m1, m2 = st.columns(2)
+    m1.metric("Lessons logged", len(this_month))
+    m2.metric("You've earned", rand(int(this_month["Tutor gets"].sum())))
+    st.caption("You're paid for each month's lessons by the 7th of the next month.")
+    if not mine_l.empty:
+        st.markdown("#### Your recent lessons")
+        st.dataframe(mine_l.sort_values(["Date", "Logged"], ascending=False).head(15)[
+                         ["Date", "Student", "Subject", "Minutes", "Topics", "Tutor gets"]],
+                     hide_index=True, width="stretch",
+                     column_config={"Tutor gets": st.column_config.NumberColumn("You earn", format="R%d")})
+
 # ---------- Navigation (menu bar along the top) ----------
 P_HOME = st.Page(page_home, title="Home", url_path="home", default=True)
 P_TUTORS = st.Page(page_tutors, title="Our tutors", url_path="tutors")
@@ -1353,10 +1609,11 @@ P_CHECKOUT = st.Page(page_checkout, title="Checkout", url_path="checkout", visib
 # Admin is hidden from the menu: open it at localhost:8600/admin
 P_ADMIN = st.Page(page_admin, title="Admin", url_path="admin", visibility="hidden")
 P_REVIEW = st.Page(page_review, title="Leave a review", url_path="review", visibility="hidden")
+P_LOG = st.Page(page_log, title="Log a lesson", url_path="log", visibility="hidden")
 
 nav = st.navigation(
     {
-        "": [P_HOME, P_ADMIN, P_CHECKOUT, P_REVIEW],
+        "": [P_HOME, P_ADMIN, P_CHECKOUT, P_REVIEW, P_LOG],
         "About us": [P_TUTORS, P_HOW, P_FAQ],
         "Packages & pricing": [P_PRICING, P_SPECIAL, P_QUIZ],
         "Shop": [P_SHOP, P_DOWNLOADS],
