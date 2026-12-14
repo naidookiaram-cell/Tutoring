@@ -1,0 +1,49 @@
+name: Keep KeyStone awake
+
+on:
+  schedule:
+    - cron: "0 */4 * * *"   # every 4 hours
+  workflow_dispatch:        # adds a "Run workflow" button for testing
+
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Ping Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          curl -sf -X POST "${SUPABASE_URL%/}/storage/v1/object/list/transcripts" \
+            -H "apikey: $SUPABASE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_KEY" \
+            -H "Content-Type: application/json" \
+            -d '{"prefix":"","limit":1}' > /dev/null
+          echo "Supabase is awake"
+
+      - name: Visit the Streamlit site
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+          python - <<'EOF'
+          from playwright.sync_api import sync_playwright
+
+          URL = "https://keystonetutoring.streamlit.app"
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page()
+              page.goto(URL, timeout=90000)
+              page.wait_for_timeout(10000)
+              woke = False
+              for frame in page.frames:
+                  btn = frame.get_by_text("get this app back up", exact=False)
+                  if btn.count():
+                      print("Site was asleep - waking it up")
+                      btn.first.click()
+                      woke = True
+                      break
+              page.wait_for_timeout(60000 if woke else 15000)
+              print("Done - site visited")
+              browser.close()
+          EOF
